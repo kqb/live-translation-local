@@ -30,6 +30,33 @@ HALLUCINATION_PATTERNS = [
     "♪",
     ".",
     "...",
+    # Sound descriptions (Whisper hallucinates these on silence)
+    "[blank_audio]",
+    "blank_audio",
+    "[music]",
+    "(music)",
+    "(dramatic music)",
+    "(upbeat music)",
+    "(soft music)",
+    "(gentle music)",
+    "(piano music)",
+    "(instrumental music)",
+    "(footsteps)",
+    "(birds chirping)",
+    "(cow mooing)",
+    "(applause)",
+    "(laughter)",
+    "(sighing)",
+    "(coughing)",
+    "(wind blowing)",
+    "(door closing)",
+    "(phone ringing)",
+    "(silence)",
+    "(background noise)",
+    "(keyboard clicking)",
+    "(keyboard tapping)",
+    "(typing)",
+    "(mouse clicking)",
     # Norwegian/Swedish/Danish
     "takk for at du",
     "takk for deg",
@@ -164,27 +191,59 @@ class WhisperCppTranscriber:
         if not text or len(text.strip()) == 0:
             return True
 
-        # Remove punctuation and convert to lowercase for comparison
+        import re
         import string
         text_clean = text.strip().rstrip(string.punctuation).lower()
 
-        # Check for very short transcriptions (often hallucinations)
         if len(text_clean) < 2:
             return True
 
         # Check for common hallucination patterns
         for pattern in HALLUCINATION_PATTERNS:
             pattern_lower = pattern.lower()
-            # Exact match or starts with pattern
             if text_clean == pattern_lower or text_clean.startswith(pattern_lower):
                 return True
 
-        # Check for repetitive patterns (e.g., "thank you thank you thank you")
-        words = text_clean.split()
+        # Strip all (parenthetical) and [bracket] closed-caption annotations
+        without_annotations = re.sub(r'\([^)]*\)', '', text_clean)
+        without_annotations = re.sub(r'\[[^\]]*\]', '', without_annotations).strip()
+        if not without_annotations or len(without_annotations) < 3:
+            return True
+
+        # Detect repeated phrases (catches "(upbeat music) (upbeat music) ...")
+        # Find any phrase that repeats 3+ times
+        for phrase_len in range(1, 6):
+            words = text_clean.split()
+            if len(words) < phrase_len * 3:
+                continue
+            phrase_counts: dict[str, int] = {}
+            for i in range(len(words) - phrase_len + 1):
+                phrase = " ".join(words[i:i + phrase_len])
+                phrase_counts[phrase] = phrase_counts.get(phrase, 0) + 1
+            for phrase, count in phrase_counts.items():
+                if count >= 3:
+                    # This phrase dominates the text - hallucination
+                    phrase_chars = len(phrase) * count
+                    if phrase_chars > len(text_clean) * 0.5:
+                        return True
+
+        # Strip punctuation from words for repetition check
+        import re as _re
+        stripped = _re.sub(r'[,\.!?;:、。，]+', ' ', text_clean)
+        words = stripped.split()
+
+        # Single-word repetition: if only 1-2 unique words, it's hallucination
         if len(words) > 2:
-            # If more than 50% of words are the same, it's likely a hallucination
             unique_words = set(words)
-            if len(unique_words) == 1:
+            if len(unique_words) <= 2:
+                return True
+
+        # Any single word repeating 3+ times is hallucination
+        if words:
+            from collections import Counter
+            counts = Counter(words)
+            most_common_word, most_common_count = counts.most_common(1)[0]
+            if most_common_count >= 3 and most_common_count / len(words) > 0.4:
                 return True
 
         return False
@@ -259,6 +318,8 @@ class WhisperCppTranscriber:
                 "-f", temp_wav,
                 "-oj",  # Output JSON
                 "-np",  # No prints
+                "-mc", "0",  # No text context: prevents cascading hallucinations
+                "-sns",  # Suppress non-speech tokens (music/sound descriptions)
             ]
 
             # Disable GPU if configured
@@ -384,6 +445,7 @@ def create_whisper_cpp_config(
     model_files = {
         "medium": "~/.whisper-cpp-models/ggml-medium.bin",
         "large-v3": "~/.whisper-cpp-models/ggml-large-v3.bin",
+        "large-v3-turbo": "~/.whisper-cpp-models/ggml-large-v3-turbo.bin",
         "large": "~/.whisper-cpp-models/ggml-large-v3.bin",
     }
 

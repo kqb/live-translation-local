@@ -16,10 +16,13 @@ export class G2Display {
 
   async init(): Promise<boolean> {
     try {
-      this.bridge = await waitForEvenAppBridge();
+      const timeout = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Bridge timeout")), 2000)
+      );
+      this.bridge = await Promise.race([waitForEvenAppBridge(), timeout]);
       console.log("[g2] Bridge ready");
     } catch (e) {
-      console.error("[g2] Failed to get bridge:", e);
+      console.warn("[g2] Bridge not available (expected outside Even App):", e);
       return false;
     }
 

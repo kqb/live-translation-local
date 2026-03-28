@@ -77,7 +77,8 @@ export class WsClient {
     }
 
     if (parsed.type !== "directional_subtitle") return;
-    if (parsed.direction !== "ja_to_en") return;
+    // TODO: restore "ja_to_en" filter after testing
+    // if (parsed.direction !== "ja_to_en") return;
     if (!parsed.history || parsed.history.length === 0) return;
 
     const latest = parsed.history[parsed.history.length - 1];
