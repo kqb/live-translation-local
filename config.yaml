@@ -4,7 +4,7 @@ audio:
   # Microphone settings (used when source = "microphone")
   device: "MacBook Pro Microphone"  # Built-in mic (for EN→JA)
   sample_rate: 16000  # 16kHz for Whisper
-  chunk_duration: 3.0 # seconds per audio chunk
+  chunk_duration: 2.0 # seconds per audio chunk (lower = less latency)
 
   # Secondary audio input (system audio via BlackHole for JA→EN)
   secondary:
