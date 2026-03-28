@@ -18,6 +18,7 @@ class AudioConfig:
     device: Optional[int | str] = None  # None = default mic
     sample_rate: int = 16000  # 16kHz for Whisper
     chunk_duration: float = 3.0  # seconds per chunk
+    overlap_duration: float = 0.5  # seconds of overlap between chunks
     channels: int = 1  # mono
 
 
@@ -38,8 +39,9 @@ class AudioCapture:
         self.config = config
         self.callback = callback
 
-        # Calculate samples per chunk
+        # Calculate samples per chunk and overlap
         self.chunk_samples = int(config.sample_rate * config.chunk_duration)
+        self.overlap_samples = int(config.sample_rate * config.overlap_duration)
 
         # Thread-safe queue for audio chunks
         self._queue: queue.Queue[np.ndarray] = queue.Queue()
@@ -83,8 +85,10 @@ class AudioCapture:
                 # Extract the chunk
                 chunk = full_audio[: self.chunk_samples]
 
-                # Keep remaining samples in buffer
-                remaining = full_audio[self.chunk_samples :]
+                # Keep overlap + remaining samples in buffer
+                # Start next chunk with the tail of the current one
+                overlap_start = max(0, self.chunk_samples - self.overlap_samples)
+                remaining = full_audio[overlap_start :]
                 self._buffer = [remaining] if len(remaining) > 0 else []
                 self._buffer_samples = len(remaining)
 

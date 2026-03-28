@@ -180,6 +180,8 @@ class Translator:
         self.config = config
         self._model: Optional[ctranslate2.Translator] = None
         self._tokenizer = None
+        self._cache: dict[tuple[str, str, str], str] = {}  # (text, src, tgt) -> translated
+        self._cache_max = 256
         self._cache_dir = config.cache_dir or DEFAULT_CACHE_DIR
         self._glossary = self._load_glossary()
         self._backend = config.backend  # "nllb" or "madlad"
@@ -407,6 +409,18 @@ class Translator:
                 target_lang=target_lang or self.config.target_lang,
             )
 
+        # Cache lookup
+        src = source_lang or self.config.source_lang or "unknown"
+        tgt = target_lang or self.config.target_lang
+        cache_key = (text.strip(), src, tgt)
+        if cache_key in self._cache:
+            return TranslationResult(
+                original_text=text,
+                translated_text=self._cache[cache_key],
+                source_lang=src,
+                target_lang=tgt,
+            )
+
         model, tokenizer = self._ensure_model()
 
         # Resolve language codes
@@ -469,6 +483,13 @@ class Translator:
             source_lang=src_lang or "unknown",
             target_lang=tgt_lang,
         )
+
+        # Cache the result
+        if len(self._cache) >= self._cache_max:
+            # Evict oldest entry
+            oldest = next(iter(self._cache))
+            del self._cache[oldest]
+        self._cache[cache_key] = translated_text
 
         return TranslationResult(
             original_text=text,

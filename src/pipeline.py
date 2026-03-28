@@ -237,6 +237,10 @@ class Pipeline:
         # Track which source is being processed
         self._current_source = "primary"
 
+        # Previous transcription per source (for overlap deduplication)
+        self._prev_transcription = ""
+        self._prev_secondary_transcription = ""
+
         # Separate context history for each direction
         self._translation_context_en_ja = []  # EN->JA context
         self._translation_context_ja_en = []  # JA->EN context
@@ -461,6 +465,28 @@ class Pipeline:
 
             # Use cleaned text from here on
             transcription_text = clean_text
+
+            # Overlap deduplication: strip repeated prefix from chunk overlap
+            prev = self._prev_secondary_transcription if is_secondary else self._prev_transcription
+            if prev and transcription_text:
+                # Find longest common overlap between end of prev and start of current
+                prev_words = prev.split()
+                curr_words = transcription_text.split()
+                # Check if the first N words of current match the last N words of previous
+                max_overlap = min(len(prev_words), len(curr_words), 5)
+                for n in range(max_overlap, 0, -1):
+                    if prev_words[-n:] == curr_words[:n]:
+                        transcription_text = " ".join(curr_words[n:])
+                        break
+
+            # Store for next chunk's dedup
+            if is_secondary:
+                self._prev_secondary_transcription = clean_text
+            else:
+                self._prev_transcription = clean_text
+
+            if not transcription_text:
+                return
 
             self._stats["transcriptions"] += 1
             if not self.config.translated_only:
