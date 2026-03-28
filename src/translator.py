@@ -20,6 +20,10 @@ from transformers import AutoTokenizer
 # - "michaelfeil/ct2fast-nllb-200-3.3B" (3.3B - highest quality, slower)
 DEFAULT_MODEL_REPO = "michaelfeil/ct2fast-nllb-200-1.3B"  # Upgraded for better quality
 
+# MADLAD-400 model (better JA quality than NLLB)
+MADLAD_MODEL_REPO = "santhosh/madlad400-3b-ct2"
+MADLAD_TOKENIZER = "google/madlad400-3b-mt"
+
 # Cache directory for models
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "nllb-ct2"
 
@@ -141,11 +145,12 @@ LANGUAGE_NAMES = {
 
 @dataclass
 class TranslatorConfig:
-    """Configuration for the NLLB translator."""
+    """Configuration for the translator."""
 
     enabled: bool = True
     source_lang: Optional[str] = None  # None = auto from transcriber
     target_lang: str = "es"
+    backend: str = "madlad"  # "nllb" or "madlad"
     model_repo: str = DEFAULT_MODEL_REPO
     cache_dir: Optional[Path] = None
     device: str = "auto"  # cpu, cuda, auto
@@ -164,7 +169,7 @@ class TranslationResult:
 
 
 class Translator:
-    """Text translator using CTranslate2 and NLLB-200."""
+    """Text translator using CTranslate2 with NLLB-200 or MADLAD-400."""
 
     def __init__(self, config: TranslatorConfig):
         """Initialize the translator.
@@ -177,6 +182,7 @@ class Translator:
         self._tokenizer = None
         self._cache_dir = config.cache_dir or DEFAULT_CACHE_DIR
         self._glossary = self._load_glossary()
+        self._backend = config.backend  # "nllb" or "madlad"
 
     def _get_device(self) -> str:
         """Determine the device to use."""
@@ -225,24 +231,46 @@ class Translator:
     def _ensure_model(self) -> tuple[ctranslate2.Translator, any]:
         """Ensure the model is loaded (lazy loading)."""
         if self._model is None:
-            # Download model if needed
-            model_path = self._download_model()
-
             device = self._get_device()
             compute_type = self._get_compute_type(device)
 
-            # Load CTranslate2 model
-            self._model = ctranslate2.Translator(
-                str(model_path),
-                device=device,
-                compute_type=compute_type,
-            )
+            if self._backend == "madlad":
+                # Download MADLAD model
+                from huggingface_hub import snapshot_download
 
-            # Load tokenizer from the original NLLB model
-            self._tokenizer = AutoTokenizer.from_pretrained(
-                "facebook/nllb-200-distilled-600M",
-                cache_dir=str(self._cache_dir / "tokenizer"),
-            )
+                madlad_cache = self._cache_dir / "madlad"
+                madlad_cache.mkdir(parents=True, exist_ok=True)
+                model_path = snapshot_download(
+                    repo_id=MADLAD_MODEL_REPO,
+                    cache_dir=str(madlad_cache),
+                    local_dir=str(madlad_cache / "model"),
+                )
+
+                self._model = ctranslate2.Translator(
+                    str(model_path),
+                    device=device,
+                    compute_type=compute_type,
+                )
+
+                # MADLAD uses T5 tokenizer
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    MADLAD_TOKENIZER,
+                    cache_dir=str(madlad_cache / "tokenizer"),
+                )
+            else:
+                # NLLB backend
+                model_path = self._download_model()
+
+                self._model = ctranslate2.Translator(
+                    str(model_path),
+                    device=device,
+                    compute_type=compute_type,
+                )
+
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    "facebook/nllb-200-distilled-600M",
+                    cache_dir=str(self._cache_dir / "tokenizer"),
+                )
 
         return self._model, self._tokenizer
 
@@ -385,12 +413,8 @@ class Translator:
         src_lang = source_lang or self.config.source_lang
         tgt_lang = target_lang or self.config.target_lang
 
-        # Convert to NLLB codes
-        src_nllb = self._to_nllb_code(src_lang) if src_lang else "eng_Latn"
-        tgt_nllb = self._to_nllb_code(tgt_lang)
-
         # Skip translation if source and target are the same
-        if src_nllb == tgt_nllb:
+        if src_lang == tgt_lang:
             return TranslationResult(
                 original_text=text,
                 translated_text=text,
@@ -398,26 +422,46 @@ class Translator:
                 target_lang=tgt_lang,
             )
 
-        # Tokenize with source language prefix
-        tokenizer.src_lang = src_nllb
-        inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
-        input_tokens = tokenizer.convert_ids_to_tokens(inputs["input_ids"][0])
+        if self._backend == "madlad":
+            # MADLAD uses <2xx> prefix format
+            madlad_input = f"<2{tgt_lang}> {text}"
+            input_tokens = tokenizer.convert_ids_to_tokens(
+                tokenizer.encode(madlad_input, truncation=True, max_length=128)
+            )
 
-        # Translate
-        target_prefix = [[tgt_nllb]]
-        results = model.translate_batch(
-            [input_tokens],
-            target_prefix=target_prefix,
-            beam_size=4,
-            max_decoding_length=512,
-        )
+            results = model.translate_batch(
+                [input_tokens],
+                beam_size=2,
+                max_decoding_length=128,
+            )
 
-        # Decode output
-        output_tokens = results[0].hypotheses[0]
-        translated_text = tokenizer.decode(
-            tokenizer.convert_tokens_to_ids(output_tokens),
-            skip_special_tokens=True,
-        )
+            output_tokens = results[0].hypotheses[0]
+            translated_text = tokenizer.decode(
+                tokenizer.convert_tokens_to_ids(output_tokens),
+                skip_special_tokens=True,
+            )
+        else:
+            # NLLB backend
+            src_nllb = self._to_nllb_code(src_lang) if src_lang else "eng_Latn"
+            tgt_nllb = self._to_nllb_code(tgt_lang)
+
+            tokenizer.src_lang = src_nllb
+            inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=128)
+            input_tokens = tokenizer.convert_ids_to_tokens(inputs["input_ids"][0])
+
+            target_prefix = [[tgt_nllb]]
+            results = model.translate_batch(
+                [input_tokens],
+                target_prefix=target_prefix,
+                beam_size=2,
+                max_decoding_length=128,
+            )
+
+            output_tokens = results[0].hypotheses[0]
+            translated_text = tokenizer.decode(
+                tokenizer.convert_tokens_to_ids(output_tokens),
+                skip_special_tokens=True,
+            )
 
         # Apply custom glossary
         translated_text = self._apply_glossary(
