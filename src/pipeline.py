@@ -748,17 +748,15 @@ class Pipeline:
         self._display_subtitle(text, translated_text, source_lang)
 
     def _on_streaming_confirmed(self, text: str, language: str, source: str) -> None:
-        """Callback when streaming transcriber confirms text.
+        """Callback when streaming transcriber confirms new text.
 
-        Args:
-            text: Confirmed transcription text.
-            language: Detected language.
-            source: "primary" or "secondary".
+        Accumulates confirmed text into the sentence buffer and uses
+        the same boundary detection (punctuation + JA semantic) to decide
+        when to translate. This avoids translating tiny fragments.
         """
         if not text or not text.strip():
             return
 
-        # Use pinned language if configured
         pinned = self.config.secondary_language if source == "secondary" else self.config.primary_language
         lang = pinned or language or "en"
 
@@ -767,11 +765,28 @@ class Pipeline:
 
         self._stats["transcriptions"] += 1
         source_label = "2nd" if source == "secondary" else "mic"
-        console.print(f"[dim]← [{source_label}] Streaming confirmed: \"{text}\" (lang: {lang})[/dim]")
 
-        # Send directly to translation (no chunked buffering needed —
-        # WhisperLiveKit's AlignAtt already handles sentence boundaries)
-        self._process_complete_sentence(text, lang)
+        # Accumulate into the secondary sentence buffer
+        self._secondary_sentence_buffer += text
+        self._secondary_buffer_language = lang
+        self._secondary_last_update_time = time.time()
+
+        # Check for sentence boundaries
+        complete, partial = self._extract_complete_sentences(self._secondary_sentence_buffer, lang)
+
+        if complete:
+            console.print(f"[dim]← [{source_label}] Streaming sentence: \"{complete}\" (lang: {lang})[/dim]")
+            self._process_complete_sentence(complete, lang)
+            self._secondary_sentence_buffer = partial
+        elif lang == "ja" and len(self._secondary_sentence_buffer) > 20:
+            # Japanese semantic boundary detection
+            boundary = self._find_ja_semantic_boundary(self._secondary_sentence_buffer)
+            if boundary > 10:
+                complete = self._secondary_sentence_buffer[:boundary].strip()
+                remainder = self._secondary_sentence_buffer[boundary:].strip()
+                console.print(f"[dim]← [{source_label}] Streaming JA semantic: \"{complete}\" (lang: {lang})[/dim]")
+                self._process_complete_sentence(complete, lang)
+                self._secondary_sentence_buffer = remainder
 
     def _streaming_processing_loop(self) -> None:
         """Processing loop for streaming mode.
