@@ -26,6 +26,7 @@ from .transcriber import Transcriber, TranscriberConfig
 from .translator import Translator, TranslatorConfig
 from .whisper_cpp_transcriber import WhisperCppTranscriber, create_whisper_cpp_config
 from .mlx_transcriber import MlxWhisperTranscriber, create_mlx_config
+from .streaming_transcriber import StreamingTranscriber, StreamingConfig
 from .g2_output import G2Output, G2Config
 from .omi_input import OmiAudioCapture, OmiConfig
 
@@ -156,22 +157,61 @@ class Pipeline:
         """
         self.config = config
 
+        # For streaming mode, use small audio chunks (200ms)
+        is_streaming = config.backend == "streaming"
+        audio_config = config.audio
+        secondary_config = config.secondary_audio
+        if is_streaming:
+            audio_config = AudioConfig(
+                device=config.audio.device,
+                sample_rate=config.audio.sample_rate,
+                chunk_duration=0.2,  # 200ms chunks for streaming
+                overlap_duration=0.0,  # No overlap needed for streaming
+            )
+            if secondary_config:
+                secondary_config = AudioConfig(
+                    device=secondary_config.device,
+                    sample_rate=secondary_config.sample_rate,
+                    chunk_duration=0.2,
+                    overlap_duration=0.0,
+                )
+
         # Initialize audio capture based on source
         if config.audio_source == "omi":
             console.print("[dim]→ Using Omi wearable as audio source[/dim]")
             self.audio_capture = OmiAudioCapture(config.omi)
         else:
             console.print("[dim]→ Using microphone as audio source[/dim]")
-            self.audio_capture = AudioCapture(config.audio)
+            self.audio_capture = AudioCapture(audio_config)
 
         # Secondary audio capture (e.g., system audio via BlackHole)
         self.secondary_capture: Optional[AudioCapture] = None
-        if config.secondary_audio:
-            console.print(f"[dim]→ Using secondary audio source (device {config.secondary_audio.device})[/dim]")
-            self.secondary_capture = AudioCapture(config.secondary_audio)
+        if secondary_config:
+            console.print(f"[dim]→ Using secondary audio source (device {secondary_config.device})[/dim]")
+            self.secondary_capture = AudioCapture(secondary_config)
 
         # Choose transcriber backend
-        if config.backend == "mlx-whisper":
+        self._streaming_mode = config.backend == "streaming"
+        self._streaming_transcribers: dict[str, StreamingTranscriber] = {}
+
+        if self._streaming_mode:
+            # Streaming: WhisperLiveKit with AlignAtt policy
+            # Create one streaming transcriber per audio source
+            for source_name in ["primary", "secondary"]:
+                pinned = config.primary_language if source_name == "primary" else config.secondary_language
+                st_config = StreamingConfig(
+                    model=config.transcriber.model,
+                    language=pinned,
+                    backend="mlx-whisper",
+                    min_chunk_size=0.5,
+                )
+                st = StreamingTranscriber(
+                    config=st_config,
+                    on_confirmed=lambda text, lang, src=source_name: self._on_streaming_confirmed(text, lang, src),
+                )
+                self._streaming_transcribers[source_name] = st
+            self.transcriber = None  # Not used in streaming mode
+        elif config.backend == "mlx-whisper":
             # mlx-whisper: native Apple Silicon, no subprocess overhead
             mlx_config = create_mlx_config(
                 model=config.transcriber.model,
@@ -709,6 +749,50 @@ class Pipeline:
 
         self._display_subtitle(text, translated_text, source_lang)
 
+    def _on_streaming_confirmed(self, text: str, language: str, source: str) -> None:
+        """Callback when streaming transcriber confirms text.
+
+        Args:
+            text: Confirmed transcription text.
+            language: Detected language.
+            source: "primary" or "secondary".
+        """
+        if not text or not text.strip():
+            return
+
+        # Use pinned language if configured
+        pinned = self.config.secondary_language if source == "secondary" else self.config.primary_language
+        lang = pinned or language or "en"
+
+        if lang not in ("en", "ja"):
+            return
+
+        self._stats["transcriptions"] += 1
+        source_label = "2nd" if source == "secondary" else "mic"
+        console.print(f"[dim]← [{source_label}] Streaming confirmed: \"{text}\" (lang: {lang})[/dim]")
+
+        # Send directly to translation (no chunked buffering needed —
+        # WhisperLiveKit's AlignAtt already handles sentence boundaries)
+        self._process_complete_sentence(text, lang)
+
+    def _streaming_processing_loop(self) -> None:
+        """Processing loop for streaming mode.
+
+        Feeds small audio chunks continuously to the streaming transcribers.
+        Confirmed text arrives via callbacks, not via chunked processing.
+        """
+        while not self._stop_event.is_set():
+            # Feed primary audio (mic) in small chunks
+            audio = self.audio_capture.get_chunk(timeout=0.1)
+            if audio is not None and "primary" in self._streaming_transcribers:
+                self._streaming_transcribers["primary"].feed_audio(audio)
+
+            # Feed secondary audio (BlackHole)
+            if self.secondary_capture and "secondary" in self._streaming_transcribers:
+                audio2 = self.secondary_capture.get_chunk_nowait()
+                if audio2 is not None:
+                    self._streaming_transcribers["secondary"].feed_audio(audio2)
+
     def _display_subtitle(
         self, original: str, translated: str, language: str
     ) -> None:
@@ -810,8 +894,15 @@ class Pipeline:
         console.print("[bold green]Starting Live Translator...[/bold green]")
         console.print()
 
-        # Preload models first
-        self._preload_models()
+        # Preload models first (skip for streaming — models load on first audio)
+        if not self._streaming_mode:
+            self._preload_models()
+        else:
+            # Preload translation model only
+            if self.config.translator.enabled:
+                console.print("[bold yellow]Preloading translation model...[/bold yellow]")
+                self.translator.translate("Hello", source_lang="en", target_lang=self.config.translator.target_lang)
+                console.print(f"[green]✓ Translation model loaded[/green]")
 
         # Start components
         console.print("[dim]→ Starting output servers...[/dim]")
@@ -840,11 +931,23 @@ class Pipeline:
         )
         self._translation_thread.start()
 
-        # Transcription thread (produces audio → text → translation queue)
-        self._processing_thread = threading.Thread(
-            target=self._processing_loop,
-            daemon=True,
-        )
+        if self._streaming_mode:
+            # Start streaming transcribers
+            for name, st in self._streaming_transcribers.items():
+                console.print(f"[dim]→ Starting streaming transcriber ({name})...[/dim]")
+                st.start()
+
+            # Audio feeder thread (sends small chunks to streaming transcribers)
+            self._processing_thread = threading.Thread(
+                target=self._streaming_processing_loop,
+                daemon=True,
+            )
+        else:
+            # Chunked transcription thread
+            self._processing_thread = threading.Thread(
+                target=self._processing_loop,
+                daemon=True,
+            )
         self._processing_thread.start()
 
         # Display status
@@ -872,6 +975,10 @@ class Pipeline:
 
         # Signal processing thread to stop
         self._stop_event.set()
+
+        # Stop streaming transcribers
+        for st in self._streaming_transcribers.values():
+            st.stop()
 
         # Stop components
         self.audio_capture.stop()
