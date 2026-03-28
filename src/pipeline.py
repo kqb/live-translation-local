@@ -26,7 +26,7 @@ from .transcriber import Transcriber, TranscriberConfig
 from .translator import Translator, TranslatorConfig
 from .whisper_cpp_transcriber import WhisperCppTranscriber, create_whisper_cpp_config
 from .mlx_transcriber import MlxWhisperTranscriber, create_mlx_config
-from .streaming_transcriber import DualStreamingTranscriber, StreamingConfig
+from .streaming_transcriber import StreamingTranscriber, StreamingConfig
 from .g2_output import G2Output, G2Config
 from .omi_input import OmiAudioCapture, OmiConfig
 
@@ -192,30 +192,21 @@ class Pipeline:
 
         # Choose transcriber backend
         self._streaming_mode = config.backend == "streaming"
-        self._dual_streamer: Optional[DualStreamingTranscriber] = None
+        self._streamer: Optional[StreamingTranscriber] = None
 
         if self._streaming_mode:
-            # Both sources use streaming in a SINGLE thread/event loop
-            # to share the Metal GPU context and avoid crashes
-            primary_st = StreamingConfig(
-                model=config.transcriber.model,
-                language=config.primary_language,
-                backend="mlx-whisper",
-                min_chunk_size=0.5,
-            )
-            secondary_st = StreamingConfig(
+            # Streaming: single source (audio out / BlackHole) only
+            st_config = StreamingConfig(
                 model=config.transcriber.model,
                 language=config.secondary_language,
                 backend="mlx-whisper",
                 min_chunk_size=0.5,
             )
-            self._dual_streamer = DualStreamingTranscriber(
-                primary_config=primary_st,
-                secondary_config=secondary_st,
-                on_primary_confirmed=lambda text, lang: self._on_streaming_confirmed(text, lang, "primary"),
-                on_secondary_confirmed=lambda text, lang: self._on_streaming_confirmed(text, lang, "secondary"),
+            self._streamer = StreamingTranscriber(
+                config=st_config,
+                on_confirmed=lambda text, lang: self._on_streaming_confirmed(text, lang, "secondary"),
             )
-            self.transcriber = None  # Not used in streaming mode
+            self.transcriber = None
         elif config.backend == "mlx-whisper":
             # mlx-whisper: native Apple Silicon, no subprocess overhead
             mlx_config = create_mlx_config(
@@ -811,20 +802,19 @@ class Pipeline:
     def _streaming_processing_loop(self) -> None:
         """Processing loop for streaming mode.
 
-        Both sources feed into DualStreamingTranscriber (single thread, single Metal context).
+        Audio out (BlackHole) only — feeds to streaming transcriber.
         Confirmed text arrives via callbacks → sentence buffer → translation queue.
         """
         while not self._stop_event.is_set():
-            # Feed primary audio (mic)
-            audio = self.audio_capture.get_chunk(timeout=0.1)
-            if audio is not None and self._dual_streamer:
-                self._dual_streamer.feed_primary(audio)
-
-            # Feed secondary audio (BlackHole)
-            if self.secondary_capture and self._dual_streamer:
+            # Feed secondary audio (BlackHole) to streaming transcriber
+            if self.secondary_capture and self._streamer:
                 audio2 = self.secondary_capture.get_chunk_nowait()
                 if audio2 is not None:
-                    self._dual_streamer.feed_secondary(audio2)
+                    self._streamer.feed_audio(audio2)
+                else:
+                    time.sleep(0.05)  # Don't spin
+            else:
+                time.sleep(0.1)
 
             # Flush stale sentence buffers
             self._flush_stale_buffers()
@@ -968,9 +958,9 @@ class Pipeline:
         )
         self._translation_thread.start()
 
-        if self._streaming_mode and self._dual_streamer:
-            console.print("[dim]→ Starting dual streaming transcriber...[/dim]")
-            self._dual_streamer.start()
+        if self._streaming_mode and self._streamer:
+            console.print("[dim]→ Starting streaming transcriber (audio out)...[/dim]")
+            self._streamer.start()
 
             # Audio feeder thread (sends small chunks to streaming transcribers)
             self._processing_thread = threading.Thread(
@@ -1012,8 +1002,8 @@ class Pipeline:
         self._stop_event.set()
 
         # Stop streaming transcriber
-        if self._dual_streamer:
-            self._dual_streamer.stop()
+        if self._streamer:
+            self._streamer.stop()
 
         # Stop components
         self.audio_capture.stop()
