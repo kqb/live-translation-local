@@ -364,6 +364,8 @@ class OBSOutput:
 
         # Subtitle history (for max_lines)
         self._subtitle_history: list[dict] = []
+        self._subtitle_history_top: list[dict] = []  # EN→JA
+        self._subtitle_history_bottom: list[dict] = []  # JA→EN
 
         # Last update time for auto-clear
         self._last_update_time = 0.0
@@ -397,12 +399,17 @@ class OBSOutput:
         The browser overlay will show the full scrolling history.
         """
         try:
-            if not self._subtitle_history:
+            # Find most recent entry across both histories
+            latest = None
+            for history in (self._subtitle_history_top, self._subtitle_history_bottom):
+                if history:
+                    entry = history[-1]
+                    if latest is None or entry["timestamp"] > latest["timestamp"]:
+                        latest = entry
+
+            if not latest:
                 self._text_file.write_text("", encoding="utf-8")
                 return
-
-            # Get most recent entry
-            latest = self._subtitle_history[-1]
 
             # Format based on display_format setting
             if self.config.display_format == "translated" and latest["translated"]:
@@ -550,18 +557,25 @@ class OBSOutput:
         # Clear text file
         self._write_text_file("", "")
 
-    def update(self, original: str, translated: str) -> None:
+    def update(self, original: str, translated: str, direction: str = "en_to_ja") -> None:
         """Update the subtitles.
 
         Args:
             original: Original transcribed text.
             translated: Translated text.
+            direction: Translation direction - "en_to_ja" (top) or "ja_to_en" (bottom).
         """
         self._last_update_time = time.time()
 
         if self.config.scrolling_mode:
+            # Select history based on direction
+            if direction == "en_to_ja":
+                history = self._subtitle_history_top
+            else:
+                history = self._subtitle_history_bottom
+
             # Add to history
-            self._subtitle_history.append({
+            history.append({
                 "original": original,
                 "translated": translated,
                 "timestamp": time.time(),
@@ -569,18 +583,18 @@ class OBSOutput:
 
             # Keep only recent history
             max_history = self.config.history_lines
-            if len(self._subtitle_history) > max_history:
-                self._subtitle_history = self._subtitle_history[-max_history:]
+            if len(history) > max_history:
+                del history[:-max_history]
 
             # Write all history to text file
             self._write_scrolling_text_file()
 
-            # Broadcast history to WebSocket clients
+            # Broadcast directional history to WebSocket clients
             if self.config.websocket_enabled and self._loop and not self._loop.is_closed():
                 message = {
-                    "type": "scrolling_subtitle",
-                    "history": self._subtitle_history,
-                    "scrolling": True,
+                    "type": "directional_subtitle",
+                    "direction": direction,
+                    "history": history,
                 }
 
                 try:
@@ -616,6 +630,8 @@ class OBSOutput:
     def clear(self) -> None:
         """Clear the subtitles."""
         self._subtitle_history.clear()
+        self._subtitle_history_top.clear()
+        self._subtitle_history_bottom.clear()
         self._write_text_file("", "")
 
         if self.config.websocket_enabled and self._loop and not self._loop.is_closed():
