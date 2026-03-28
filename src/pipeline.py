@@ -195,7 +195,7 @@ class Pipeline:
         self._streamer: Optional[StreamingTranscriber] = None
 
         if self._streaming_mode:
-            # Streaming: single source (audio out / BlackHole) only
+            # Streaming: audio out (BlackHole) only for now
             st_config = StreamingConfig(
                 model=config.transcriber.model,
                 language=config.secondary_language,
@@ -204,7 +204,7 @@ class Pipeline:
             )
             self._streamer = StreamingTranscriber(
                 config=st_config,
-                on_confirmed=lambda text, lang: self._on_streaming_confirmed(text, lang, "secondary"),
+                on_segment=lambda text, lang, start, end: self._on_streaming_segment(text, lang, start, end),
             )
             self.transcriber = None
         elif config.backend == "mlx-whisper":
@@ -745,59 +745,26 @@ class Pipeline:
 
         self._display_subtitle(text, translated_text, source_lang)
 
-    def _on_streaming_confirmed(self, text: str, language: str, source: str) -> None:
-        """Callback when streaming transcriber confirms new text.
+    def _on_streaming_segment(self, text: str, language: str, start: float, end: float) -> None:
+        """Callback when streaming transcriber emits a new committed segment.
 
-        Accumulates confirmed text into the sentence buffer and uses
-        the same boundary detection (punctuation + JA semantic) to decide
-        when to translate. This avoids translating tiny fragments.
+        WhisperLiveKit segments are already split by punctuation and silence,
+        so each segment is roughly sentence-level. Send directly to translation.
         """
         if not text or not text.strip():
             return
 
-        pinned = self.config.secondary_language if source == "secondary" else self.config.primary_language
-        lang = pinned or language or "en"
+        lang = self.config.secondary_language or language or "ja"
 
         if lang not in ("en", "ja"):
             return
 
         self._stats["transcriptions"] += 1
-        source_label = "2nd" if source == "secondary" else "mic"
-        is_secondary = source == "secondary"
+        console.print(f"[dim]← [stream] Segment [{start:.1f}s-{end:.1f}s]: \"{text}\" (lang: {lang})[/dim]")
 
-        # Accumulate into the correct per-source buffer
-        if is_secondary:
-            self._secondary_sentence_buffer += text
-            self._secondary_buffer_language = lang
-            self._secondary_last_update_time = time.time()
-            buf = self._secondary_sentence_buffer
-        else:
-            self._sentence_buffer += text
-            self._buffer_language = lang
-            self._last_update_time = time.time()
-            buf = self._sentence_buffer
-
-        # Check for sentence boundaries
-        complete, partial = self._extract_complete_sentences(buf, lang)
-
-        if complete:
-            console.print(f"[dim]← [{source_label}] Streaming sentence: \"{complete}\" (lang: {lang})[/dim]")
-            self._process_complete_sentence(complete, lang)
-            if is_secondary:
-                self._secondary_sentence_buffer = partial
-            else:
-                self._sentence_buffer = partial
-        elif lang == "ja" and len(buf) > 20:
-            boundary = self._find_ja_semantic_boundary(buf)
-            if boundary > 10:
-                complete = buf[:boundary].strip()
-                remainder = buf[boundary:].strip()
-                console.print(f"[dim]← [{source_label}] Streaming JA semantic: \"{complete}\" (lang: {lang})[/dim]")
-                self._process_complete_sentence(complete, lang)
-                if is_secondary:
-                    self._secondary_sentence_buffer = remainder
-                else:
-                    self._sentence_buffer = remainder
+        # WhisperLiveKit already segments by punctuation/silence
+        # Send directly to translation queue
+        self._process_complete_sentence(text, lang)
 
     def _streaming_processing_loop(self) -> None:
         """Processing loop for streaming mode.
