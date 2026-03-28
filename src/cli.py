@@ -63,9 +63,9 @@ def cli() -> None:
 @click.option(
     "-b",
     "--backend",
-    type=click.Choice(["whisper-cpp", "faster-whisper"]),
-    default="whisper-cpp",
-    help="Whisper backend (default: whisper-cpp for Apple Silicon)",
+    type=click.Choice(["mlx-whisper", "whisper-cpp", "faster-whisper"]),
+    default="mlx-whisper",
+    help="Whisper backend (default: mlx-whisper for Apple Silicon)",
 )
 @click.option(
     "--translated-only",

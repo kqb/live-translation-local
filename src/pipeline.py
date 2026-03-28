@@ -24,6 +24,7 @@ from .obs_output import OBSOutput, OutputConfig
 from .transcriber import Transcriber, TranscriberConfig
 from .translator import Translator, TranslatorConfig
 from .whisper_cpp_transcriber import WhisperCppTranscriber, create_whisper_cpp_config
+from .mlx_transcriber import MlxWhisperTranscriber, create_mlx_config
 from .g2_output import G2Output, G2Config
 from .omi_input import OmiAudioCapture, OmiConfig
 
@@ -45,7 +46,7 @@ class PipelineConfig:
     translator: TranslatorConfig = field(default_factory=TranslatorConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     g2: G2Config = field(default_factory=G2Config)
-    backend: str = "whisper-cpp"  # "whisper-cpp" or "faster-whisper"
+    backend: str = "mlx-whisper"  # "mlx-whisper", "whisper-cpp", or "faster-whisper"
     translated_only: bool = False  # Only show translated text in console output
 
     @classmethod
@@ -169,16 +170,23 @@ class Pipeline:
             self.secondary_capture = AudioCapture(config.secondary_audio)
 
         # Choose transcriber backend
-        if config.backend == "whisper-cpp":
-            # Use whisper.cpp for Apple Silicon optimization
+        if config.backend == "mlx-whisper":
+            # mlx-whisper: native Apple Silicon, no subprocess overhead
+            mlx_config = create_mlx_config(
+                model=config.transcriber.model,
+                language=config.transcriber.language,
+            )
+            self.transcriber = MlxWhisperTranscriber(mlx_config)
+        elif config.backend == "whisper-cpp":
+            # whisper.cpp: subprocess-based, GGML models
             whisper_cpp_config = create_whisper_cpp_config(
                 model=config.transcriber.model,
                 language=config.transcriber.language,
-                threads=10,  # M4 Max has many cores
+                threads=10,
             )
             self.transcriber = WhisperCppTranscriber(whisper_cpp_config)
         else:
-            # Use faster-whisper (default for CUDA/CPU)
+            # faster-whisper (default for CUDA/CPU)
             self.transcriber = Transcriber(config.transcriber)
 
         self.translator = Translator(config.translator)
@@ -269,6 +277,54 @@ class Pipeline:
         if len(context) > self._max_context_sentences:
             del context[:-self._max_context_sentences]
 
+    def _find_ja_semantic_boundary(self, text: str) -> int:
+        """Find a semantic sentence boundary in Japanese text.
+
+        Looks for complete-thought markers: verb endings, sentence-final
+        particles, and transition words that signal the start of a new clause.
+
+        Args:
+            text: Buffered Japanese text.
+
+        Returns:
+            Index after the boundary, or -1 if no boundary found.
+        """
+        # Verb endings that signal a complete thought (ordered longest first)
+        complete_endings = [
+            "しました", "ました", "います", "ています", "ません",
+            "ください", "します", "です", "ある", "った",
+            "した", "ない", "たい", "れる", "せる",
+        ]
+
+        # Transition words that signal start of a NEW clause
+        # If these appear mid-buffer, the text BEFORE them is complete
+        transition_words = [
+            "まず", "次に", "最後に", "また", "そして",
+            "しかし", "ただし", "さらに", "つまり", "なお",
+            "第二に", "第三に",
+        ]
+
+        best_boundary = -1
+
+        # Check for verb endings
+        for ending in complete_endings:
+            idx = text.find(ending)
+            while idx != -1:
+                boundary = idx + len(ending)
+                if boundary > best_boundary:
+                    best_boundary = boundary
+                idx = text.find(ending, idx + 1)
+
+        # Check for transition words (boundary is BEFORE the transition)
+        for word in transition_words:
+            idx = text.find(word)
+            if idx > 10:  # Must have some content before the transition
+                # Boundary is just before the transition word
+                if best_boundary == -1 or idx > best_boundary:
+                    best_boundary = idx
+
+        return best_boundary
+
     def _extract_complete_sentences(self, text: str, language: str) -> tuple[str, str]:
         """Extract complete sentences from text, leaving partial sentence in buffer.
 
@@ -326,12 +382,12 @@ class Pipeline:
             if not speech_timestamps:
                 # No speech — flush buffers on timeout
                 if is_secondary:
-                    if self._secondary_sentence_buffer and (time.time() - self._secondary_last_update_time) > 2.0:
+                    if self._secondary_sentence_buffer and (time.time() - self._secondary_last_update_time) > self.config.audio.chunk_duration * 2:
                         self._process_complete_sentence(self._secondary_sentence_buffer, self._secondary_buffer_language)
                         self._secondary_sentence_buffer = ""
                         self._secondary_buffer_language = None
                 else:
-                    if self._sentence_buffer and (time.time() - self._last_update_time) > 2.0:
+                    if self._sentence_buffer and (time.time() - self._last_update_time) > self.config.audio.chunk_duration * 2:
                         self._process_complete_sentence(self._sentence_buffer, self._buffer_language)
                         self._sentence_buffer = ""
                         self._buffer_language = None
@@ -387,13 +443,13 @@ class Pipeline:
 
                 # Check if the correct buffer has timed out
                 if is_secondary:
-                    if self._secondary_sentence_buffer and (time.time() - self._secondary_last_update_time) > 2.0:
+                    if self._secondary_sentence_buffer and (time.time() - self._secondary_last_update_time) > self.config.audio.chunk_duration * 2:
                         console.print(f"[dim]→ [{source_label}] Processing buffered partial (timeout)...[/dim]")
                         self._process_complete_sentence(self._secondary_sentence_buffer, self._secondary_buffer_language)
                         self._secondary_sentence_buffer = ""
                         self._secondary_buffer_language = None
                 else:
-                    if self._sentence_buffer and (time.time() - self._last_update_time) > 2.0:
+                    if self._sentence_buffer and (time.time() - self._last_update_time) > self.config.audio.chunk_duration * 2:
                         console.print(f"[dim]→ [{source_label}] Processing buffered partial (timeout)...[/dim]")
                         self._process_complete_sentence(self._sentence_buffer, self._buffer_language)
                         self._sentence_buffer = ""
@@ -473,6 +529,22 @@ class Pipeline:
                     self._secondary_sentence_buffer = partial_text
                 else:
                     self._sentence_buffer = partial_text
+            elif source_lang == "ja" and len(sentence_buffer) > 20:
+                # Japanese semantic boundary: flush at verb endings or before transitions
+                boundary = self._find_ja_semantic_boundary(sentence_buffer)
+                if boundary > 10:
+                    complete = sentence_buffer[:boundary].strip()
+                    remainder = sentence_buffer[boundary:].strip()
+                    if not self.config.translated_only:
+                        console.print(f"[dim]→ [{source_label}] JA semantic boundary: \"{complete}\"[/dim]")
+                    self._process_complete_sentence(complete, source_lang)
+                    if is_secondary:
+                        self._secondary_sentence_buffer = remainder
+                    else:
+                        self._sentence_buffer = remainder
+                else:
+                    if not self.config.translated_only:
+                        console.print(f"[dim]← [{source_label}] Buffering partial: \"{sentence_buffer}\" ({len(sentence_buffer)} chars)[/dim]")
             else:
                 # Translate buffered partial text (progressive translation)
                 if not self.config.translated_only:
@@ -604,13 +676,18 @@ class Pipeline:
         console.print()  # Add spacing
 
     def _flush_stale_buffers(self) -> None:
-        """Flush sentence buffers that have been idle for too long."""
+        """Flush sentence buffers that have been idle for too long.
+
+        Timeout must exceed chunk_duration + processing time to avoid
+        premature flushing between chunks. Using 2x chunk_duration as threshold.
+        """
         now = time.time()
-        if self._sentence_buffer and (now - self._last_update_time) > 2.0:
+        flush_timeout = self.config.audio.chunk_duration * 2  # e.g., 6.0s for 3.0s chunks
+        if self._sentence_buffer and (now - self._last_update_time) > flush_timeout:
             self._process_complete_sentence(self._sentence_buffer, self._buffer_language)
             self._sentence_buffer = ""
             self._buffer_language = None
-        if self._secondary_sentence_buffer and (now - self._secondary_last_update_time) > 2.0:
+        if self._secondary_sentence_buffer and (now - self._secondary_last_update_time) > flush_timeout:
             self._process_complete_sentence(self._secondary_sentence_buffer, self._secondary_buffer_language)
             self._secondary_sentence_buffer = ""
             self._secondary_buffer_language = None
