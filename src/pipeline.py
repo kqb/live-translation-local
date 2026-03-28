@@ -201,7 +201,9 @@ class Pipeline:
                 language=config.secondary_language,
                 backend="mlx-whisper",
                 min_chunk_size=0.5,
-                diarization=False,  # TODO: enable when torchaudio/pyannote version conflict resolved
+                # Diarization via WhisperLiveKit disabled: diart requires HF auth
+                # that WLK doesn't pass through. Use standalone diarization instead.
+                diarization=False,
             )
             self._streamer = StreamingTranscriber(
                 config=st_config,

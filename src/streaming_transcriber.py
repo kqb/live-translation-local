@@ -17,6 +17,21 @@ from typing import Callable, Optional
 
 import numpy as np
 
+# Monkey-patch torchaudio for speechbrain/diart compatibility
+# (torchaudio 2.11 removed deprecated APIs that these libs still use)
+import types
+import sys
+import torchaudio
+if not hasattr(torchaudio, "list_audio_backends"):
+    torchaudio.list_audio_backends = lambda: ["soundfile"]
+if not hasattr(torchaudio, "set_audio_backend"):
+    torchaudio.set_audio_backend = lambda backend: None
+if "torchaudio.io" not in sys.modules:
+    _io_mod = types.ModuleType("torchaudio.io")
+    # Stub StreamReader used by diart.sources (we feed PCM directly, not via StreamReader)
+    _io_mod.StreamReader = type("StreamReader", (), {"__init__": lambda self, *a, **kw: None})
+    sys.modules["torchaudio.io"] = _io_mod
+
 
 @dataclass
 class StreamingConfig:

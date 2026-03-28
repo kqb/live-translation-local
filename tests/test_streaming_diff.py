@@ -64,9 +64,8 @@ def main():
         speaker_str = f" [Spk {speaker}]" if speaker is not None else ""
         print(f"  [{start:6.1f}s-{end:6.1f}s]{speaker_str} {text}")
 
-    # Start without diarization to validate text-diff; enable later
-    use_diarization = "--diarize" in sys.argv
-    print(f"Diarization: {'ON' if use_diarization else 'OFF (pass --diarize to enable)'}")
+    use_diarization = "--no-diarize" not in sys.argv
+    print(f"Diarization: {'ON (diart)' if use_diarization else 'OFF (pass without --no-diarize to enable)'}")
 
     config = StreamingConfig(
         model="large-v3-turbo",
@@ -74,7 +73,7 @@ def main():
         backend="mlx-whisper",
         min_chunk_size=0.5,
         diarization=use_diarization,
-        diarization_backend="sortformer",
+        diarization_backend="diart",
     )
 
     transcriber = StreamingTranscriber(config=config, on_segment=on_segment)
