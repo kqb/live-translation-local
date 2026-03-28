@@ -1,7 +1,8 @@
 """Streaming transcriber using WhisperLiveKit with AlignAtt policy.
 
 Replaces chunked transcription with continuous streaming ASR.
-Audio flows in small increments, text is emitted as it stabilizes.
+Both audio sources share a SINGLE async event loop and thread to avoid
+Metal GPU conflicts (two MLX instances crash the GPU driver).
 """
 
 from __future__ import annotations
@@ -29,173 +30,170 @@ class StreamingConfig:
     initial_prompt: Optional[str] = None
 
 
-class StreamingTranscriber:
-    """Streaming speech-to-text using WhisperLiveKit's AlignAtt policy.
+class DualStreamingTranscriber:
+    """Dual-source streaming ASR using a single event loop and Metal context.
 
-    Runs an async AudioProcessor internally. Audio is fed via feed_audio(),
-    and confirmed transcriptions are delivered via a callback.
+    Runs two WhisperLiveKit AudioProcessors in the SAME async event loop
+    on the SAME thread, so they share the Metal GPU context and don't crash.
     """
 
     def __init__(
         self,
-        config: StreamingConfig,
-        on_confirmed: Optional[Callable[[str, str], None]] = None,
-        on_hypothesis: Optional[Callable[[str, str], None]] = None,
+        primary_config: StreamingConfig,
+        secondary_config: StreamingConfig,
+        on_primary_confirmed: Optional[Callable[[str, str], None]] = None,
+        on_secondary_confirmed: Optional[Callable[[str, str], None]] = None,
     ):
-        """Initialize streaming transcriber.
+        self.primary_config = primary_config
+        self.secondary_config = secondary_config
+        self.on_primary_confirmed = on_primary_confirmed
+        self.on_secondary_confirmed = on_secondary_confirmed
 
-        Args:
-            config: Streaming configuration.
-            on_confirmed: Callback for confirmed text: (text, language).
-            on_hypothesis: Callback for hypothesis text: (text, language).
-        """
-        self.config = config
-        self.on_confirmed = on_confirmed
-        self.on_hypothesis = on_hypothesis
-
-        self._processor = None
+        self._primary_processor = None
+        self._secondary_processor = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._running = False
-        self._results_task = None
-        self._last_confirmed = ""  # Track last confirmed text for diffing
+
+        # Track last confirmed text for diffing
+        self._primary_last_confirmed = ""
+        self._secondary_last_confirmed = ""
+
+        # Audio queues (thread-safe) — audio is pushed from main thread
+        self._primary_audio_queue: asyncio.Queue = None
+        self._secondary_audio_queue: asyncio.Queue = None
 
     def start(self) -> None:
-        """Start the streaming transcriber in a background thread."""
         if self._running:
             return
-
         self._running = True
         self._thread = threading.Thread(target=self._run_async_loop, daemon=True)
         self._thread.start()
-
-        # Wait for the event loop to be ready
         while self._loop is None and self._running:
             time.sleep(0.05)
 
     def stop(self) -> None:
-        """Stop the streaming transcriber."""
         self._running = False
-        if self._processor:
-            asyncio.run_coroutine_threadsafe(
-                self._cleanup(), self._loop
-            ).result(timeout=5.0)
         if self._loop and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(self._loop.stop)
         if self._thread:
-            self._thread.join(timeout=3.0)
+            self._thread.join(timeout=5.0)
 
-    async def _cleanup(self):
-        """Clean up processor."""
-        if self._processor:
-            await self._processor.cleanup() if asyncio.iscoroutinefunction(self._processor.cleanup) else self._processor.cleanup()
-
-    def feed_audio(self, audio: np.ndarray) -> None:
-        """Feed audio data to the streaming processor.
-
-        Args:
-            audio: Audio as float32 numpy array, 16kHz mono.
-        """
-        if not self._running or not self._loop or not self._processor:
+    def feed_primary(self, audio: np.ndarray) -> None:
+        """Feed audio from primary source (mic)."""
+        if not self._running or not self._loop or not self._primary_audio_queue:
             return
+        pcm = (audio * 32767).astype(np.int16).tobytes()
+        self._loop.call_soon_threadsafe(self._primary_audio_queue.put_nowait, pcm)
 
-        # Convert float32 to int16 PCM bytes (WhisperLiveKit expects PCM)
-        audio_int16 = (audio * 32767).astype(np.int16)
-        pcm_bytes = audio_int16.tobytes()
-
-        asyncio.run_coroutine_threadsafe(
-            self._feed(pcm_bytes), self._loop
-        )
-
-    async def _feed(self, pcm_bytes: bytes) -> None:
-        """Feed PCM bytes to the processor."""
-        if self._processor:
-            await self._processor.process_audio(pcm_bytes)
+    def feed_secondary(self, audio: np.ndarray) -> None:
+        """Feed audio from secondary source (BlackHole)."""
+        if not self._running or not self._loop or not self._secondary_audio_queue:
+            return
+        pcm = (audio * 32767).astype(np.int16).tobytes()
+        self._loop.call_soon_threadsafe(self._secondary_audio_queue.put_nowait, pcm)
 
     def _run_async_loop(self) -> None:
-        """Run the async event loop in a background thread."""
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
-
         try:
-            self._loop.run_until_complete(self._run_streaming())
+            self._loop.run_until_complete(self._run_both())
         except Exception as e:
             print(f"[streaming] Error: {e}")
+            import traceback
+            traceback.print_exc()
         finally:
             self._loop.close()
 
-    async def _run_streaming(self) -> None:
-        """Initialize and run the streaming processor."""
+    async def _run_both(self) -> None:
+        """Initialize both processors in the same event loop."""
         from whisperlivekit import AudioProcessor, WhisperLiveKitConfig
 
-        # Build config
-        wlk_config = WhisperLiveKitConfig(
-            backend=self.config.backend,
-            model_size=self.config.model,
-            lan=self.config.language or "auto",
-            min_chunk_size=self.config.min_chunk_size,
+        self._primary_audio_queue = asyncio.Queue()
+        self._secondary_audio_queue = asyncio.Queue()
+
+        # Create both processors sequentially (same thread = same Metal context)
+        primary_wlk = WhisperLiveKitConfig(
+            backend=self.primary_config.backend,
+            model_size=self.primary_config.model,
+            lan=self.primary_config.language or "auto",
+            min_chunk_size=self.primary_config.min_chunk_size,
             buffer_trimming="segment",
-            buffer_trimming_sec=self.config.buffer_trimming_sec,
-            vad=True,
-            pcm_input=True,  # We send raw PCM
-            transcription=True,
-            diarization=False,
-            backend_policy="simulstreaming",
-            init_prompt=self.config.initial_prompt,
+            buffer_trimming_sec=self.primary_config.buffer_trimming_sec,
+            vad=True, pcm_input=True, transcription=True,
+            diarization=False, backend_policy="simulstreaming",
+            init_prompt=self.primary_config.initial_prompt,
         )
 
-        self._processor = AudioProcessor(config=wlk_config)
+        secondary_wlk = WhisperLiveKitConfig(
+            backend=self.secondary_config.backend,
+            model_size=self.secondary_config.model,
+            lan=self.secondary_config.language or "auto",
+            min_chunk_size=self.secondary_config.min_chunk_size,
+            buffer_trimming="segment",
+            buffer_trimming_sec=self.secondary_config.buffer_trimming_sec,
+            vad=True, pcm_input=True, transcription=True,
+            diarization=False, backend_policy="simulstreaming",
+            init_prompt=self.secondary_config.initial_prompt,
+        )
 
-        # Start the results consumer (must await create_tasks)
-        results_gen = await self._processor.create_tasks()
+        self._primary_processor = AudioProcessor(config=primary_wlk)
+        self._secondary_processor = AudioProcessor(config=secondary_wlk)
 
+        primary_gen = await self._primary_processor.create_tasks()
+        secondary_gen = await self._secondary_processor.create_tasks()
+
+        # Run all tasks concurrently in the same event loop
+        await asyncio.gather(
+            self._feed_loop(self._primary_audio_queue, self._primary_processor),
+            self._feed_loop(self._secondary_audio_queue, self._secondary_processor),
+            self._results_loop(primary_gen, "primary"),
+            self._results_loop(secondary_gen, "secondary"),
+        )
+
+    async def _feed_loop(self, audio_queue: asyncio.Queue, processor) -> None:
+        """Feed audio from queue to processor."""
+        while self._running:
+            try:
+                pcm = await asyncio.wait_for(audio_queue.get(), timeout=0.1)
+                await processor.process_audio(pcm)
+            except asyncio.TimeoutError:
+                continue
+
+    async def _results_loop(self, results_gen, source: str) -> None:
+        """Consume results from a processor."""
         async for front_data in results_gen:
             if not self._running:
                 break
 
-            self._process_front_data(front_data)
+            if source == "primary":
+                self._process_results(front_data, source, self.on_primary_confirmed)
+            else:
+                self._process_results(front_data, source, self.on_secondary_confirmed)
 
-    def _process_front_data(self, front_data) -> None:
-        """Process streaming results and dispatch callbacks.
+    def _process_results(self, front_data, source: str, callback) -> None:
+        """Process results and emit new confirmed text via diff."""
+        if not front_data.lines:
+            return
 
-        WhisperLiveKit emits growing confirmed text (each line contains the
-        full confirmed text so far). We diff against the last confirmed text
-        to extract only the newly confirmed portion.
-        """
-        if front_data.lines:
-            for segment in front_data.lines:
-                if not segment.text or not segment.text.strip():
-                    continue
+        last = self._primary_last_confirmed if source == "primary" else self._secondary_last_confirmed
 
-                current = segment.text.strip()
-                lang = segment.detected_language or "en"
+        for segment in front_data.lines:
+            if not segment.text or not segment.text.strip():
+                continue
 
-                # Diff: extract only the new text since last confirmed
-                if current.startswith(self._last_confirmed):
-                    new_text = current[len(self._last_confirmed):].strip()
-                else:
-                    new_text = current
+            current = segment.text.strip()
+            lang = segment.detected_language or "en"
 
-                if new_text and self.on_confirmed:
-                    self.on_confirmed(new_text, lang)
+            if current.startswith(last):
+                new_text = current[len(last):].strip()
+            else:
+                new_text = current
 
-                self._last_confirmed = current
+            if new_text and callback:
+                callback(new_text, lang)
 
-        # Hypothesis (buffer, not yet confirmed)
-        if front_data.buffer_transcription and front_data.buffer_transcription.strip():
-            if self.on_hypothesis:
-                self.on_hypothesis(front_data.buffer_transcription.strip(), "")
-
-    def transcribe(self, audio: np.ndarray, language: Optional[str] = None) -> TranscriptionResult:
-        """Compatibility method for chunked pipeline.
-
-        Feeds audio to the streaming processor and returns empty result.
-        The actual results come via callbacks.
-        """
-        self.feed_audio(audio)
-        return TranscriptionResult(
-            text="",
-            language=language or "",
-            confidence=0.0,
-            segments=[],
-        )
+            if source == "primary":
+                self._primary_last_confirmed = current
+            else:
+                self._secondary_last_confirmed = current

@@ -26,7 +26,7 @@ from .transcriber import Transcriber, TranscriberConfig
 from .translator import Translator, TranslatorConfig
 from .whisper_cpp_transcriber import WhisperCppTranscriber, create_whisper_cpp_config
 from .mlx_transcriber import MlxWhisperTranscriber, create_mlx_config
-from .streaming_transcriber import StreamingTranscriber, StreamingConfig
+from .streaming_transcriber import DualStreamingTranscriber, StreamingConfig
 from .g2_output import G2Output, G2Config
 from .omi_input import OmiAudioCapture, OmiConfig
 
@@ -157,17 +157,24 @@ class Pipeline:
         """
         self.config = config
 
-        # For streaming mode, secondary uses small chunks (200ms), primary stays normal
+        # For streaming mode, both sources use small chunks (200ms)
         is_streaming = config.backend == "streaming"
         audio_config = config.audio
         secondary_config = config.secondary_audio
-        if is_streaming and secondary_config:
-            secondary_config = AudioConfig(
-                device=secondary_config.device,
-                sample_rate=secondary_config.sample_rate,
-                chunk_duration=0.2,  # 200ms chunks for streaming
-                overlap_duration=0.0,  # No overlap needed for streaming
+        if is_streaming:
+            audio_config = AudioConfig(
+                device=config.audio.device,
+                sample_rate=config.audio.sample_rate,
+                chunk_duration=0.2,
+                overlap_duration=0.0,
             )
+            if secondary_config:
+                secondary_config = AudioConfig(
+                    device=secondary_config.device,
+                    sample_rate=secondary_config.sample_rate,
+                    chunk_duration=0.2,
+                    overlap_duration=0.0,
+                )
 
         # Initialize audio capture based on source
         if config.audio_source == "omi":
@@ -185,31 +192,30 @@ class Pipeline:
 
         # Choose transcriber backend
         self._streaming_mode = config.backend == "streaming"
-        self._streaming_transcribers: dict[str, StreamingTranscriber] = {}
+        self._dual_streamer: Optional[DualStreamingTranscriber] = None
 
         if self._streaming_mode:
-            # Streaming: WhisperLiveKit with AlignAtt policy
-            # Only ONE streaming transcriber to avoid Metal GPU conflicts
-            # Use streaming for secondary (BlackHole/JA) where quality matters most
-            st_config = StreamingConfig(
+            # Both sources use streaming in a SINGLE thread/event loop
+            # to share the Metal GPU context and avoid crashes
+            primary_st = StreamingConfig(
+                model=config.transcriber.model,
+                language=config.primary_language,
+                backend="mlx-whisper",
+                min_chunk_size=0.5,
+            )
+            secondary_st = StreamingConfig(
                 model=config.transcriber.model,
                 language=config.secondary_language,
                 backend="mlx-whisper",
                 min_chunk_size=0.5,
             )
-            st = StreamingTranscriber(
-                config=st_config,
-                on_confirmed=lambda text, lang: self._on_streaming_confirmed(text, lang, "secondary"),
+            self._dual_streamer = DualStreamingTranscriber(
+                primary_config=primary_st,
+                secondary_config=secondary_st,
+                on_primary_confirmed=lambda text, lang: self._on_streaming_confirmed(text, lang, "primary"),
+                on_secondary_confirmed=lambda text, lang: self._on_streaming_confirmed(text, lang, "secondary"),
             )
-            self._streaming_transcribers["secondary"] = st
-
-            # Primary (mic/EN) uses whisper.cpp (CPU) to avoid Metal GPU conflict
-            whisper_cpp_config = create_whisper_cpp_config(
-                model=config.transcriber.model,
-                language=config.primary_language,
-                threads=10,
-            )
-            self.transcriber = WhisperCppTranscriber(whisper_cpp_config)
+            self.transcriber = None  # Not used in streaming mode
         elif config.backend == "mlx-whisper":
             # mlx-whisper: native Apple Silicon, no subprocess overhead
             mlx_config = create_mlx_config(
@@ -766,49 +772,61 @@ class Pipeline:
 
         self._stats["transcriptions"] += 1
         source_label = "2nd" if source == "secondary" else "mic"
+        is_secondary = source == "secondary"
 
-        # Accumulate into the secondary sentence buffer
-        self._secondary_sentence_buffer += text
-        self._secondary_buffer_language = lang
-        self._secondary_last_update_time = time.time()
+        # Accumulate into the correct per-source buffer
+        if is_secondary:
+            self._secondary_sentence_buffer += text
+            self._secondary_buffer_language = lang
+            self._secondary_last_update_time = time.time()
+            buf = self._secondary_sentence_buffer
+        else:
+            self._sentence_buffer += text
+            self._buffer_language = lang
+            self._last_update_time = time.time()
+            buf = self._sentence_buffer
 
         # Check for sentence boundaries
-        complete, partial = self._extract_complete_sentences(self._secondary_sentence_buffer, lang)
+        complete, partial = self._extract_complete_sentences(buf, lang)
 
         if complete:
             console.print(f"[dim]← [{source_label}] Streaming sentence: \"{complete}\" (lang: {lang})[/dim]")
             self._process_complete_sentence(complete, lang)
-            self._secondary_sentence_buffer = partial
-        elif lang == "ja" and len(self._secondary_sentence_buffer) > 20:
-            # Japanese semantic boundary detection
-            boundary = self._find_ja_semantic_boundary(self._secondary_sentence_buffer)
+            if is_secondary:
+                self._secondary_sentence_buffer = partial
+            else:
+                self._sentence_buffer = partial
+        elif lang == "ja" and len(buf) > 20:
+            boundary = self._find_ja_semantic_boundary(buf)
             if boundary > 10:
-                complete = self._secondary_sentence_buffer[:boundary].strip()
-                remainder = self._secondary_sentence_buffer[boundary:].strip()
+                complete = buf[:boundary].strip()
+                remainder = buf[boundary:].strip()
                 console.print(f"[dim]← [{source_label}] Streaming JA semantic: \"{complete}\" (lang: {lang})[/dim]")
                 self._process_complete_sentence(complete, lang)
-                self._secondary_sentence_buffer = remainder
+                if is_secondary:
+                    self._secondary_sentence_buffer = remainder
+                else:
+                    self._sentence_buffer = remainder
 
     def _streaming_processing_loop(self) -> None:
         """Processing loop for streaming mode.
 
-        Primary (mic/EN): chunked mlx-whisper (uses standard _process_audio_chunk)
-        Secondary (BlackHole/JA): streaming WhisperLiveKit (fed via callbacks)
+        Both sources feed into DualStreamingTranscriber (single thread, single Metal context).
+        Confirmed text arrives via callbacks → sentence buffer → translation queue.
         """
         while not self._stop_event.is_set():
-            # Primary audio: chunked processing (same as non-streaming)
+            # Feed primary audio (mic)
             audio = self.audio_capture.get_chunk(timeout=0.1)
-            if audio is not None:
-                self._current_source = "primary"
-                self._process_audio_chunk(audio)
+            if audio is not None and self._dual_streamer:
+                self._dual_streamer.feed_primary(audio)
 
-            # Secondary audio: feed to streaming transcriber
-            if self.secondary_capture and "secondary" in self._streaming_transcribers:
+            # Feed secondary audio (BlackHole)
+            if self.secondary_capture and self._dual_streamer:
                 audio2 = self.secondary_capture.get_chunk_nowait()
                 if audio2 is not None:
-                    self._streaming_transcribers["secondary"].feed_audio(audio2)
+                    self._dual_streamer.feed_secondary(audio2)
 
-            # Flush stale buffers (for primary chunked path)
+            # Flush stale sentence buffers
             self._flush_stale_buffers()
 
     def _display_subtitle(
@@ -914,15 +932,12 @@ class Pipeline:
 
         # Preload models
         if self._streaming_mode:
-            # Streaming: preload chunked model for primary + translation model
+            # Streaming: only preload translation model, Whisper loads on first audio
             console.print("[bold yellow]Preloading models...[/bold yellow]")
-            dummy_audio = np.zeros(16000, dtype=np.float32)
-            self.transcriber.transcribe(dummy_audio)
-            console.print(f"[green]✓ Whisper model loaded (chunked, for mic)[/green]")
             if self.config.translator.enabled:
                 self.translator.translate("Hello", source_lang="en", target_lang=self.config.translator.target_lang)
                 console.print(f"[green]✓ Translation model loaded[/green]")
-            console.print("[dim]Streaming model for secondary source loads on first audio[/dim]")
+            console.print("[dim]Streaming Whisper models load on first audio[/dim]")
         else:
             self._preload_models()
 
@@ -953,11 +968,9 @@ class Pipeline:
         )
         self._translation_thread.start()
 
-        if self._streaming_mode:
-            # Start streaming transcribers
-            for name, st in self._streaming_transcribers.items():
-                console.print(f"[dim]→ Starting streaming transcriber ({name})...[/dim]")
-                st.start()
+        if self._streaming_mode and self._dual_streamer:
+            console.print("[dim]→ Starting dual streaming transcriber...[/dim]")
+            self._dual_streamer.start()
 
             # Audio feeder thread (sends small chunks to streaming transcribers)
             self._processing_thread = threading.Thread(
@@ -998,9 +1011,9 @@ class Pipeline:
         # Signal processing thread to stop
         self._stop_event.set()
 
-        # Stop streaming transcribers
-        for st in self._streaming_transcribers.values():
-            st.stop()
+        # Stop streaming transcriber
+        if self._dual_streamer:
+            self._dual_streamer.stop()
 
         # Stop components
         self.audio_capture.stop()
