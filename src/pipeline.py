@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import re
 import signal
 import sys
@@ -203,6 +204,8 @@ class Pipeline:
         # Pipeline state
         self._running = False
         self._processing_thread: Optional[threading.Thread] = None
+        self._translation_thread: Optional[threading.Thread] = None
+        self._translation_queue: queue.Queue[tuple[str, str]] = queue.Queue()  # (text, source_lang)
         self._stop_event = threading.Event()
 
         # Silero VAD model
@@ -599,16 +602,32 @@ class Pipeline:
             console.print(f"[red]{traceback.format_exc()}[/red]")
 
     def _process_complete_sentence(self, text: str, source_lang: str) -> None:
-        """Process a complete sentence for translation and output.
+        """Enqueue a complete sentence for async translation.
 
-        Args:
-            text: Complete sentence text.
-            source_lang: Source language code.
+        Non-blocking: puts the sentence on the translation queue so the
+        transcription thread can immediately process the next audio chunk.
         """
-        # Determine direction and target language
+        self._translation_queue.put((text, source_lang))
+
+    def _translation_worker(self) -> None:
+        """Translation thread: dequeues sentences and translates them."""
+        while not self._stop_event.is_set():
+            try:
+                text, source_lang = self._translation_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            try:
+                self._translate_and_output(text, source_lang)
+            except Exception as e:
+                self._stats["errors"] += 1
+                console.print(f"[red]Translation error: {e}[/red]")
+
+    def _translate_and_output(self, text: str, source_lang: str) -> None:
+        """Translate a sentence and send to outputs."""
         if source_lang == "en":
             direction = "en_to_ja"
-            target_lang = self.config.translator.target_lang  # "ja"
+            target_lang = self.config.translator.target_lang
         elif source_lang == "ja":
             direction = "ja_to_en"
             target_lang = "en"
@@ -616,7 +635,6 @@ class Pipeline:
             direction = "en_to_ja"
             target_lang = self.config.translator.target_lang
 
-        # Translate if enabled
         if self.config.translator.enabled:
             context_text = self._build_translation_context(text, direction)
 
@@ -640,14 +658,12 @@ class Pipeline:
         else:
             translated_text = ""
 
-        # Output with direction
         if not self.config.translated_only:
             console.print(f"[dim]→ Updating output ({direction})...[/dim]")
         self.output.update(text, translated_text, direction=direction)
         if self.g2_output:
             self.g2_output.update(text, translated_text)
 
-        # Display in console
         self._display_subtitle(text, translated_text, source_lang)
 
     def _display_subtitle(
@@ -770,9 +786,18 @@ class Pipeline:
             console.print("[dim]→ Starting secondary audio capture...[/dim]")
             self.secondary_capture.start()
 
-        # Start processing thread
+        # Start processing threads
         self._running = True
         self._stop_event.clear()
+
+        # Translation worker thread (consumes from translation queue)
+        self._translation_thread = threading.Thread(
+            target=self._translation_worker,
+            daemon=True,
+        )
+        self._translation_thread.start()
+
+        # Transcription thread (produces audio → text → translation queue)
         self._processing_thread = threading.Thread(
             target=self._processing_loop,
             daemon=True,
@@ -817,6 +842,11 @@ class Pipeline:
         if self._processing_thread is not None:
             self._processing_thread.join(timeout=2.0)
             self._processing_thread = None
+
+        # Wait for translation queue to drain
+        if self._translation_thread is not None:
+            self._translation_thread.join(timeout=5.0)
+            self._translation_thread = None
 
         self._running = False
 
