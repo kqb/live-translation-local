@@ -203,12 +203,13 @@ class Pipeline:
             )
             self._streaming_transcribers["secondary"] = st
 
-            # Primary (mic/EN) uses chunked mlx-whisper (fast enough for EN)
-            mlx_config = create_mlx_config(
+            # Primary (mic/EN) uses whisper.cpp (CPU) to avoid Metal GPU conflict
+            whisper_cpp_config = create_whisper_cpp_config(
                 model=config.transcriber.model,
                 language=config.primary_language,
+                threads=10,
             )
-            self.transcriber = MlxWhisperTranscriber(mlx_config)
+            self.transcriber = WhisperCppTranscriber(whisper_cpp_config)
         elif config.backend == "mlx-whisper":
             # mlx-whisper: native Apple Silicon, no subprocess overhead
             mlx_config = create_mlx_config(
