@@ -201,10 +201,11 @@ class Pipeline:
                 language=config.secondary_language,
                 backend="mlx-whisper",
                 min_chunk_size=0.5,
+                diarization=False,  # TODO: enable when torchaudio/pyannote version conflict resolved
             )
             self._streamer = StreamingTranscriber(
                 config=st_config,
-                on_segment=lambda text, lang, start, end: self._on_streaming_segment(text, lang, start, end),
+                on_segment=lambda text, lang, start, end, speaker=None: self._on_streaming_segment(text, lang, start, end, speaker),
             )
             self.transcriber = None
         elif config.backend == "mlx-whisper":
@@ -745,11 +746,11 @@ class Pipeline:
 
         self._display_subtitle(text, translated_text, source_lang)
 
-    def _on_streaming_segment(self, text: str, language: str, start: float, end: float) -> None:
-        """Callback when streaming transcriber emits a new committed segment.
+    def _on_streaming_segment(self, text: str, language: str, start: float, end: float, speaker: Optional[int] = None) -> None:
+        """Callback when streaming transcriber emits a complete sentence.
 
-        WhisperLiveKit segments are already split by punctuation and silence,
-        so each segment is roughly sentence-level. Send directly to translation.
+        Text has been diffed from the growing LINES window and split at
+        sentence boundaries (。？！.?!) before arriving here.
         """
         if not text or not text.strip():
             return
@@ -760,10 +761,10 @@ class Pipeline:
             return
 
         self._stats["transcriptions"] += 1
-        console.print(f"[dim]← [stream] Segment [{start:.1f}s-{end:.1f}s]: \"{text}\" (lang: {lang})[/dim]")
+        speaker_label = f" [Speaker {speaker}]" if speaker is not None else ""
+        console.print(f"[dim]← [stream]{speaker_label} [{start:.1f}s-{end:.1f}s]: \"{text}\" (lang: {lang})[/dim]")
 
-        # WhisperLiveKit already segments by punctuation/silence
-        # Send directly to translation queue
+        # Send complete sentence to translation queue
         self._process_complete_sentence(text, lang)
 
     def _streaming_processing_loop(self) -> None:
