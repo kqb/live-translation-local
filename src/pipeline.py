@@ -322,7 +322,7 @@ class Pipeline:
 
             # Silero VAD: skip chunks with no speech
             audio_tensor = torch.from_numpy(audio).float()
-            speech_timestamps = get_speech_timestamps(audio_tensor, self._vad_model, sampling_rate=16000)
+            speech_timestamps = get_speech_timestamps(audio_tensor, self._vad_model, sampling_rate=16000, threshold=0.3)
             if not speech_timestamps:
                 # No speech — flush buffers on timeout
                 if is_secondary:
@@ -430,21 +430,7 @@ class Pipeline:
                 sentence_buffer = self._sentence_buffer
                 buffer_language = self._buffer_language
 
-            # For JA→EN: translate each chunk immediately (no buffering)
-            if source_lang == "ja":
-                # Flush any existing EN buffer for this source first
-                if sentence_buffer and buffer_language == "en":
-                    self._process_complete_sentence(sentence_buffer, "en")
-                    if is_secondary:
-                        self._secondary_sentence_buffer = ""
-                        self._secondary_buffer_language = None
-                    else:
-                        self._sentence_buffer = ""
-                        self._buffer_language = None
-                self._process_complete_sentence(transcription_text, "ja")
-                return
-
-            # EN→JA: use sentence buffering (English has clear punctuation)
+            # Flush buffer on language change
             if buffer_language and buffer_language != source_lang:
                 if sentence_buffer:
                     if not self.config.translated_only:
@@ -468,8 +454,9 @@ class Pipeline:
             # Extract complete sentences
             complete_text, partial_text = self._extract_complete_sentences(sentence_buffer, source_lang)
 
-            # Force flush if buffer is too long (prevent waiting forever)
-            max_buffer_chars = 150  # ~2-3 sentences worth
+            # Force flush if buffer is too long
+            # Japanese needs more buffer (SOV: verb at end, longer clause chains)
+            max_buffer_chars = 250 if source_lang == "ja" else 150
             if len(sentence_buffer) > max_buffer_chars and not complete_text:
                 if not self.config.translated_only:
                     console.print(f"[dim]→ [{source_label}] Buffer size limit ({len(sentence_buffer)} chars), forcing translation...[/dim]")
@@ -497,14 +484,16 @@ class Pipeline:
                 else:
                     target_lang = "en"
 
-                # Skip progressive translation for SOV target languages (EN→JA, EN→KO, etc.)
+                # Skip progressive translation for SOV languages (source or target)
+                # SOV source (JA→EN): verb comes last, partial translation is meaningless
+                # SOV target (EN→JA): word order changes drastically, partial is misleading
                 sov_languages = {"ja", "ko"}
-                is_sov_translation = (target_lang in sov_languages)
+                is_sov_involved = (target_lang in sov_languages) or (source_lang in sov_languages)
 
                 min_progressive_chars = 80
                 if (sentence_buffer and
                     self.config.translator.enabled and
-                    (not is_sov_translation or len(sentence_buffer) >= min_progressive_chars)):
+                    (not is_sov_involved or len(sentence_buffer) >= min_progressive_chars)):
 
                     if not self.config.translated_only:
                         console.print(f"[dim]→ [{source_label}] Translating partial buffer ({direction})...[/dim]")
@@ -614,6 +603,18 @@ class Pipeline:
         console.print(Panel(text, border_style="cyan", padding=(0, 1)))
         console.print()  # Add spacing
 
+    def _flush_stale_buffers(self) -> None:
+        """Flush sentence buffers that have been idle for too long."""
+        now = time.time()
+        if self._sentence_buffer and (now - self._last_update_time) > 2.0:
+            self._process_complete_sentence(self._sentence_buffer, self._buffer_language)
+            self._sentence_buffer = ""
+            self._buffer_language = None
+        if self._secondary_sentence_buffer and (now - self._secondary_last_update_time) > 2.0:
+            self._process_complete_sentence(self._secondary_sentence_buffer, self._secondary_buffer_language)
+            self._secondary_sentence_buffer = ""
+            self._secondary_buffer_language = None
+
     def _processing_loop(self) -> None:
         """Main processing loop running in a separate thread."""
         while not self._stop_event.is_set():
@@ -629,6 +630,9 @@ class Pipeline:
                 if audio2 is not None:
                     self._current_source = "secondary"
                     self._process_audio_chunk(audio2)
+
+            # Flush stale buffers even when no audio arrives
+            self._flush_stale_buffers()
 
             if audio is None and self.output.should_clear():
                 self.output.clear()
