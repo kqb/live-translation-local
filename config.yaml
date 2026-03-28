@@ -24,8 +24,8 @@ audio:
     reconnect_delay: 5.0    # Seconds to wait before reconnecting
     battery_monitoring: true  # Monitor battery level (warnings only)
 
-# Backend: "whisper-cpp" (default, best for Apple Silicon) or "faster-whisper" (best for CUDA)
-# Override with: live-translator run --backend faster-whisper
+# Backend: "mlx-whisper" (fastest, Apple Silicon native) or "whisper-cpp" or "faster-whisper" (CUDA)
+# Override with: live-translator run --backend whisper-cpp
 
 whisper:
   model: "large-v3-turbo"  # tiny, base, small, medium, large-v3, large-v3-turbo
