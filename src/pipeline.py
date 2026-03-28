@@ -540,8 +540,9 @@ class Pipeline:
             complete_text, partial_text = self._extract_complete_sentences(sentence_buffer, source_lang)
 
             # Force flush if buffer is too long
-            # Japanese needs more buffer (SOV: verb at end, longer clause chains)
-            max_buffer_chars = 250 if source_lang == "ja" else 150
+            # Japanese needs slightly more buffer (SOV: verb at end)
+            # But too long causes NLLB to choke (8-16s translations)
+            max_buffer_chars = 150
             if len(sentence_buffer) > max_buffer_chars and not complete_text:
                 if not self.config.translated_only:
                     console.print(f"[dim]→ [{source_label}] Buffer size limit ({len(sentence_buffer)} chars), forcing translation...[/dim]")
@@ -632,15 +633,31 @@ class Pipeline:
 
         Non-blocking: puts the sentence on the translation queue so the
         transcription thread can immediately process the next audio chunk.
+        Drops oldest items if queue is backed up.
         """
-        self._translation_queue.put((text, source_lang))
+        # Drop stale items if queue is backed up (keep only last 3)
+        while self._translation_queue.qsize() > 3:
+            try:
+                dropped = self._translation_queue.get_nowait()
+                console.print(f"[yellow]⚠ Dropping stale translation: \"{dropped[0][:30]}...\"[/yellow]")
+            except queue.Empty:
+                break
+
+        self._translation_queue.put((text, source_lang, time.time()))
 
     def _translation_worker(self) -> None:
         """Translation thread: dequeues sentences and translates them."""
         while not self._stop_event.is_set():
             try:
-                text, source_lang = self._translation_queue.get(timeout=0.5)
+                item = self._translation_queue.get(timeout=0.5)
+                text, source_lang, enqueued_at = item
             except queue.Empty:
+                continue
+
+            # Skip if too stale (>10s old)
+            age = time.time() - enqueued_at
+            if age > 10.0:
+                console.print(f"[yellow]⚠ Skipping stale translation ({age:.1f}s old): \"{text[:30]}...\"[/yellow]")
                 continue
 
             try:
