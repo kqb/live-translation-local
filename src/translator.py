@@ -447,6 +447,7 @@ class Translator:
                 [input_tokens],
                 beam_size=2,
                 max_decoding_length=128,
+                repetition_penalty=1.2,
             )
 
             output_tokens = results[0].hypotheses[0]
@@ -469,6 +470,7 @@ class Translator:
                 target_prefix=target_prefix,
                 beam_size=2,
                 max_decoding_length=128,
+                repetition_penalty=1.2,
             )
 
             output_tokens = results[0].hypotheses[0]
@@ -476,6 +478,15 @@ class Translator:
                 tokenizer.convert_tokens_to_ids(output_tokens),
                 skip_special_tokens=True,
             )
+
+            # Detect degenerate looping output
+            words = translated_text.split()
+            if len(words) > 6:
+                from collections import Counter
+                wc = Counter(words)
+                top_word, top_count = wc.most_common(1)[0]
+                if top_count > len(words) * 0.4:
+                    translated_text = ""  # Reject degenerate output
 
         # Apply custom glossary
         translated_text = self._apply_glossary(

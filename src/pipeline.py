@@ -617,7 +617,7 @@ class Pipeline:
                     self.output.update(sentence_buffer, translated_partial, direction=direction)
                     if self.g2_output:
                         self.g2_output.update(sentence_buffer, translated_partial)
-                elif is_sov_translation:
+                elif is_sov_involved:
                     if not self.config.translated_only:
                         console.print(f"[dim]  [{source_label}] (waiting for more context before SOV translation)[/dim]")
 
