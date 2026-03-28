@@ -29,6 +29,7 @@ class MlxWhisperConfig:
     model: str = "large-v3-turbo"
     language: Optional[str] = None  # None = auto-detect
     initial_prompt: Optional[str] = None  # Domain hints for better accuracy
+    condition_on_previous: bool = False  # Disabled: causes over-fragmentation with short chunks
 
 
 class MlxWhisperTranscriber:
@@ -39,6 +40,7 @@ class MlxWhisperTranscriber:
         self._model_repo = MODEL_REPOS.get(config.model)
         if not self._model_repo:
             raise ValueError(f"Unknown model: {config.model}. Available: {list(MODEL_REPOS.keys())}")
+        self._previous_text: str = ""  # Last transcription for context
 
     def _is_hallucination(self, text: str) -> bool:
         """Check if text is a Whisper hallucination."""
@@ -115,12 +117,15 @@ class MlxWhisperTranscriber:
         # Build options
         lang = language or self.config.language
         decode_options = {
-            "condition_on_previous_text": False,
+            "condition_on_previous_text": self.config.condition_on_previous,
         }
         if lang:
             decode_options["language"] = lang
 
-        if self.config.initial_prompt:
+        # Use previous transcription as prompt for better coherence
+        if self.config.condition_on_previous and self._previous_text:
+            decode_options["initial_prompt"] = self._previous_text[-200:]
+        elif self.config.initial_prompt:
             decode_options["initial_prompt"] = self.config.initial_prompt
 
         # Transcribe directly from numpy array — no temp file needed
@@ -147,6 +152,10 @@ class MlxWhisperTranscriber:
         if self._is_hallucination(full_text):
             full_text = ""
             segments = []
+
+        # Store for next chunk's context (only non-empty, non-hallucinated)
+        if full_text:
+            self._previous_text = full_text
 
         # Language detection
         detected_lang = result.get("language", "")

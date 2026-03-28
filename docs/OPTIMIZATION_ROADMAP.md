@@ -1,7 +1,7 @@
 # Pipeline Optimization Roadmap
 
 **Last updated:** 2026-03-28
-**Current latency:** ~5.0s per chunk (3.0s audio + 1.6s transcribe + 0.3s translate)
+**Current latency:** ~2.76s per chunk (2.0s audio + 0.5s transcribe + 0.3s translate, parallel)
 
 ## Completed
 
@@ -13,6 +13,13 @@
 - [x] **JA sentence buffering** — Buffer JA chunks until sentence boundary or silence. Fixes SOV→SVO fragmentation.
 - [x] **Stale buffer flushing** — Flush idle buffers from main loop, not just on audio events.
 - [x] **Benchmark test suite** — `tests/benchmark_pipeline.py` with Edge TTS neural voices.
+- [x] **mlx-whisper** — Native Apple Silicon inference, 3x faster (0.54s avg vs 1.61s whisper.cpp).
+- [x] **Semantic JA boundary detection** — Flush at verb endings (します、ました、です) and transitions (まず、次に、最後に).
+- [x] **Parallel translation pipeline** — Translation runs in separate thread via queue. Transcription overlaps with translation.
+- [x] **Chunk duration 3s→2s** — 1s less base latency per chunk.
+- [x] **Chunk overlap (0.5s)** — Overlapping audio between chunks prevents word cuts at boundaries.
+- [x] **Translation caching** — LRU cache (256 entries) for repeated phrases.
+- [x] **condition_on_previous_text** — Tested and disabled. Causes over-fragmentation with 2s chunks.
 
 ## High Impact
 
