@@ -201,9 +201,8 @@ class Pipeline:
                 language=config.secondary_language,
                 backend="mlx-whisper",
                 min_chunk_size=0.5,
-                # Diarization via WhisperLiveKit disabled: diart requires HF auth
-                # that WLK doesn't pass through. Use standalone diarization instead.
-                diarization=False,
+                diarization=True,
+                diarization_backend="diart",
             )
             self._streamer = StreamingTranscriber(
                 config=st_config,

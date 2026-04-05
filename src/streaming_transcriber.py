@@ -153,6 +153,8 @@ class StreamingTranscriber:
 
         self._audio_queue = asyncio.Queue()
 
+        use_diarization = self.config.diarization
+
         wlk_config = WhisperLiveKitConfig(
             backend=self.config.backend,
             model_size=self.config.model,
@@ -163,13 +165,34 @@ class StreamingTranscriber:
             vad=True,
             pcm_input=True,
             transcription=True,
-            diarization=self.config.diarization,
+            diarization=use_diarization,
             diarization_backend=self.config.diarization_backend,
             backend_policy="simulstreaming",
             init_prompt=self.config.initial_prompt,
         )
 
-        processor = AudioProcessor(config=wlk_config)
+        try:
+            processor = AudioProcessor(config=wlk_config)
+        except Exception as e:
+            if use_diarization:
+                print(f"[streaming] Diarization failed to init ({e}), falling back to transcription-only")
+                wlk_config = WhisperLiveKitConfig(
+                    backend=self.config.backend,
+                    model_size=self.config.model,
+                    lan=self.config.language or "auto",
+                    min_chunk_size=self.config.min_chunk_size,
+                    buffer_trimming="segment",
+                    buffer_trimming_sec=self.config.buffer_trimming_sec,
+                    vad=True,
+                    pcm_input=True,
+                    transcription=True,
+                    diarization=False,
+                    backend_policy="simulstreaming",
+                    init_prompt=self.config.initial_prompt,
+                )
+                processor = AudioProcessor(config=wlk_config)
+            else:
+                raise
         results_gen = await processor.create_tasks()
 
         await asyncio.gather(
