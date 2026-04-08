@@ -89,3 +89,18 @@ temp/
 .claude/sessions/
 .claude/cache/
 .worktrees/
+# AI agent metadata
+CLAUDE.md
+.serena/
+.windsurf/
+.codeiumignore
+memory-bank/
+reference_files/
+# OS / editor
+*.swp
+*.bak
+*.backup
+# Build / deps
+node_modules/
+.venv/
+*.pyc
